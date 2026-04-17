@@ -1,0 +1,4 @@
+{"role":"user","content":"refactor the reader"}
+{"role":"assistant","content":"I'll start by reading the current implementation."}
+{"role":"tool","name":"Read","result":"..."}
+{"role":"assistant","content":"Here's the plan..."}
