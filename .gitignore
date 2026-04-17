@@ -7,3 +7,10 @@ build/
 *.egg-info/
 .pytest_cache/
 ~/.claude-resume/
+
+# Override user's global ~/.gitignore_global for this repo: plans and design
+# docs ARE the deliverable here, not private meta-docs.
+!docs/plans/
+!docs/plans/**
+!docs/design/
+!docs/design/**
