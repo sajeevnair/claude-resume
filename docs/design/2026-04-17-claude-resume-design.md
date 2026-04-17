@@ -256,9 +256,8 @@ Dogfood on live 2-session workflow. Document observations in README's "Known qui
 │   ├── fake-claude.sh                 (integration test helper)
 │   └── com.sajeevnair.claude-resume.plist.template
 └── docs/
-    └── superpowers/
-        └── specs/
-            └── 2026-04-17-claude-resume-design.md
+    └── design/
+        └── 2026-04-17-claude-resume-design.md
 ```
 
 ## 10. Install & usage (target README summary)
