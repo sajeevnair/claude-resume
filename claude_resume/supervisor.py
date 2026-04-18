@@ -9,6 +9,8 @@ import time as _time
 from typing import Callable, Optional
 
 from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
+from claude_resume.notify import Notifier
+from claude_resume.state import load_state, save_state
 from claude_resume.tmux import Pane, list_panes
 
 
@@ -95,15 +97,12 @@ def execute_resume(
     send_keys_fn(pane_id, f"claude --resume {session_uuid}", enter=True)
 
 
-from claude_resume.state import load_state, save_state  # noqa: E402
-
-
 def handle_limit_hit(
     *,
     state_path: Path,
     pane_id: str,
     reset_at: datetime,  # aware UTC
-    notifier,
+    notifier: Notifier,
     schedule_wake_fn: Callable[[datetime], bool],
     resume_fn: Callable[[str, str], None],
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -141,7 +140,6 @@ def handle_limit_hit(
         message=f"pane {pane_id} ({pane.cwd}): limit hit, resuming at {reset_at.astimezone().strftime('%-I:%M%p').lower()}",
     )
 
-    # Sleep until reset.
     remaining = (reset_at - now_fn()).total_seconds()
     if remaining > 0:
         sleep_fn(remaining)

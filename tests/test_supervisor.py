@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
 from unittest.mock import MagicMock, call, patch
 
 from claude_resume.discovery import cwd_to_slug
@@ -137,7 +136,7 @@ class TestExecuteResume:
 
 class TestHandleLimitHit:
     def test_notifies_schedules_wake_sleeps_resumes_updates_state(
-        self, tmp_path: Path, session_uuid: str, monkeypatch
+        self, tmp_path: Path, session_uuid: str
     ):
         # Build a state with one tracked pane.
         from claude_resume.state import State, TrackedPane, save_state
@@ -178,6 +177,8 @@ class TestHandleLimitHit:
         assert len(schedule_calls) == 1
         # resume_fn called with pane+uuid
         assert resume_calls == [("%42", session_uuid)]
+        # now == reset, so remaining <= 0 — no sleep should have been invoked
+        assert sleep_calls == []
         # State updated
         from claude_resume.state import load_state
 

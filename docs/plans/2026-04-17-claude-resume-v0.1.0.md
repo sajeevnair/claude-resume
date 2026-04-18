@@ -1714,16 +1714,13 @@ This task assembles the full daemon. The scan runs every 5s, watchdog fires on J
 Append to `tests/test_supervisor.py`:
 
 ```python
-from datetime import timedelta
-from threading import Event
-
 from claude_resume.notify import NoopNotifier
 from claude_resume.supervisor import handle_limit_hit
 
 
 class TestHandleLimitHit:
     def test_notifies_schedules_wake_sleeps_resumes_updates_state(
-        self, tmp_path: Path, session_uuid: str, monkeypatch
+        self, tmp_path: Path, session_uuid: str
     ):
         # Build a state with one tracked pane.
         from claude_resume.state import State, TrackedPane, save_state
@@ -1764,6 +1761,8 @@ class TestHandleLimitHit:
         assert len(schedule_calls) == 1
         # resume_fn called with pane+uuid
         assert resume_calls == [("%42", session_uuid)]
+        # now == reset, so remaining <= 0 — no sleep should have been invoked
+        assert sleep_calls == []
         # State updated
         from claude_resume.state import load_state
 
@@ -1781,11 +1780,11 @@ Expected: FAIL — `ImportError: cannot import name 'handle_limit_hit'`
 - [ ] **Step 3: Add `handle_limit_hit` to `claude_resume/supervisor.py`**
 
 ```python
-# Append to claude_resume/supervisor.py
-from datetime import timedelta
-from typing import Callable, Optional
-
-from claude_resume.state import load_state, save_state
+# Append to claude_resume/supervisor.py.
+# Add `timedelta` to the existing datetime import at the top of the file,
+# and add these to the top-of-file imports:
+#   from claude_resume.notify import Notifier
+#   from claude_resume.state import load_state, save_state
 
 
 def handle_limit_hit(
@@ -1793,7 +1792,7 @@ def handle_limit_hit(
     state_path: Path,
     pane_id: str,
     reset_at: datetime,  # aware UTC
-    notifier,
+    notifier: Notifier,
     schedule_wake_fn: Callable[[datetime], bool],
     resume_fn: Callable[[str, str], None],
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -1831,7 +1830,6 @@ def handle_limit_hit(
         message=f"pane {pane_id} ({pane.cwd}): limit hit, resuming at {reset_at.astimezone().strftime('%-I:%M%p').lower()}",
     )
 
-    # Sleep until reset.
     remaining = (reset_at - now_fn()).total_seconds()
     if remaining > 0:
         sleep_fn(remaining)
