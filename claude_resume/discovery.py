@@ -6,10 +6,12 @@ so it can be unit-tested without mocking.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
+_CLAUDE_CMD = re.compile(r"(?:^|/)claude(?:\s|$)")
 
 
 def cwd_to_slug(cwd: Path) -> str:
@@ -39,3 +41,29 @@ def latest_jsonl_for_slug(projects_root: Path, slug: str) -> Path | None:
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def has_claude_child(pane_pid: int) -> bool:
+    """True if the process tree rooted at pane_pid has a direct child running `claude`.
+
+    Uses `pgrep -P <pid> -a` which lists pid+command for direct children only.
+    Matches `claude` as a whole command word (not `myclaudeclone`).
+    """
+    result = subprocess.run(
+        ["pgrep", "-P", str(pane_pid), "-a"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # pgrep returns 1 when no matches; anything else is fine
+    if result.returncode not in (0, 1):
+        return False
+    for line in result.stdout.splitlines():
+        # line format: "<pid> <cmd with args>"
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        cmd = parts[1]
+        if _CLAUDE_CMD.search(cmd):
+            return True
+    return False

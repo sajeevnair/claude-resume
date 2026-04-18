@@ -1,7 +1,8 @@
 import time
 from pathlib import Path
+from unittest.mock import patch
 
-from claude_resume.discovery import cwd_to_slug, latest_jsonl_for_slug
+from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
 
 
 class TestCwdToSlug:
@@ -74,3 +75,38 @@ class TestLatestJsonlForSlug:
         jsonl.write_text("{}\n")
         result = latest_jsonl_for_slug(tmp_path, "-my-slug")
         assert result == jsonl
+
+
+class TestHasClaudeChild:
+    def test_returns_true_when_claude_is_a_child(self):
+        # pgrep -P <pid> -a returns "pid command_with_args"
+        mock_output = "99234 claude\n99235 bash\n"
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = mock_output
+            mock_run.return_value.returncode = 0
+            assert has_claude_child(99100) is True
+
+    def test_returns_false_when_no_children(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = ""
+            mock_run.return_value.returncode = 1  # pgrep returns 1 if no matches
+            assert has_claude_child(99100) is False
+
+    def test_returns_false_when_children_are_not_claude(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = "99234 vim\n99235 bash\n"
+            mock_run.return_value.returncode = 0
+            assert has_claude_child(99100) is False
+
+    def test_matches_claude_as_whole_word_only(self):
+        # A command called "myclaudeclone" should NOT match
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = "99234 myclaudeclone --flag\n"
+            mock_run.return_value.returncode = 0
+            assert has_claude_child(99100) is False
+
+    def test_matches_when_claude_has_args(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = "99234 claude --resume abc-123\n"
+            mock_run.return_value.returncode = 0
+            assert has_claude_child(99100) is True
