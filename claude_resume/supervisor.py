@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+import time as _time
+from typing import Callable, Optional
 
 from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
 from claude_resume.tmux import Pane, list_panes
@@ -69,3 +70,26 @@ def scan_workbench(session_name: str, projects_root: Path) -> list[DiscoveredPan
             )
         )
     return discovered
+
+
+def execute_resume(
+    *,
+    pane_id: str,
+    session_uuid: str,
+    send_keys_fn: Callable[..., None] = None,
+    sleep_fn: Callable[[float], None] = _time.sleep,
+) -> None:
+    """Inject the resume sequence into a tmux pane.
+
+    Sequence:
+      1. C-c to flush the stuck TUI (no-op if it had already exited cleanly)
+      2. 500ms pause to let the shell redraw its prompt
+      3. `claude --resume <uuid>` + Enter
+
+    send_keys_fn is injected for testability; defaults to tmux.send_keys at runtime.
+    """
+    if send_keys_fn is None:
+        from claude_resume.tmux import send_keys as send_keys_fn  # type: ignore[misc]
+    send_keys_fn(pane_id, "C-c", enter=False)
+    sleep_fn(0.5)
+    send_keys_fn(pane_id, f"claude --resume {session_uuid}", enter=True)

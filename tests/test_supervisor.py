@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 from claude_resume.discovery import cwd_to_slug
-from claude_resume.supervisor import LIMIT_RE, find_limit_reset_in_tail, parse_reset_timestamp, scan_workbench
+from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, parse_reset_timestamp, scan_workbench
 from claude_resume.tmux import Pane
 
 
@@ -102,3 +102,32 @@ class TestScanWorkbench:
             projects_root = tmp_path / ".claude" / "projects"
             projects_root.mkdir(parents=True)
             assert scan_workbench("claude-work", projects_root) == []
+
+
+class TestExecuteResume:
+    def test_sends_ctrl_c_then_resume_command(self):
+        mock_tmux_send = MagicMock()
+        execute_resume(
+            pane_id="%42",
+            session_uuid="abc-123",
+            send_keys_fn=mock_tmux_send,
+            sleep_fn=lambda s: None,
+        )
+        assert mock_tmux_send.call_count == 2
+        # First call: C-c
+        assert mock_tmux_send.call_args_list[0] == call("%42", "C-c", enter=False)
+        # Second call: claude --resume <uuid>
+        assert mock_tmux_send.call_args_list[1] == call(
+            "%42", "claude --resume abc-123", enter=True
+        )
+
+    def test_sleeps_between_ctrl_c_and_command(self):
+        recorded: list[float] = []
+        execute_resume(
+            pane_id="%42",
+            session_uuid="abc-123",
+            send_keys_fn=lambda *a, **k: None,
+            sleep_fn=recorded.append,
+        )
+        # One sleep of 0.5s between keystrokes
+        assert recorded == [0.5]
