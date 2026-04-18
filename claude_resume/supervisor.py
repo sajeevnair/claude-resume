@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
+from claude_resume.tmux import Pane, list_panes
 
 
 LIMIT_RE = re.compile(r"Claude AI usage limit reached\|(\d{10})")
@@ -32,3 +36,36 @@ def find_limit_reset_in_tail(jsonl_path: Path, *, tail_bytes: int = 16 * 1024) -
     if not matches:
         return None
     return parse_reset_timestamp(matches[-1].group(1))
+
+
+@dataclass(frozen=True)
+class DiscoveredPane:
+    pane: Pane
+    project_slug: str
+    session_uuid: str
+    jsonl_path: Path
+
+
+def scan_workbench(session_name: str, projects_root: Path) -> list[DiscoveredPane]:
+    """List tmux panes running claude and resolve each to its session JSONL.
+
+    Skips panes without a claude child process or without a JSONL yet
+    (claude may have just launched and not written anything).
+    """
+    discovered: list[DiscoveredPane] = []
+    for pane in list_panes(session_name):
+        if not has_claude_child(pane.pane_pid):
+            continue
+        slug = cwd_to_slug(Path(pane.cwd))
+        jsonl = latest_jsonl_for_slug(projects_root, slug)
+        if jsonl is None:
+            continue
+        discovered.append(
+            DiscoveredPane(
+                pane=pane,
+                project_slug=slug,
+                session_uuid=jsonl.stem,
+                jsonl_path=jsonl,
+            )
+        )
+    return discovered

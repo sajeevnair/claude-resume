@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
-from claude_resume.supervisor import LIMIT_RE, find_limit_reset_in_tail, parse_reset_timestamp
+from claude_resume.supervisor import LIMIT_RE, find_limit_reset_in_tail, parse_reset_timestamp, scan_workbench
+from claude_resume.tmux import Pane
 
 
 class TestLimitRegex:
@@ -53,3 +55,47 @@ class TestFindLimitResetInTail:
 
     def test_handles_missing_file(self, tmp_path: Path):
         assert find_limit_reset_in_tail(tmp_path / "missing.jsonl") is None
+
+
+class TestScanWorkbench:
+    def test_finds_pane_with_claude_and_maps_jsonl(self, tmp_path: Path, session_uuid: str):
+        # Set up: one tmux pane whose cwd maps to a project dir with a fresh JSONL.
+        cwd = tmp_path / "Users" / "x" / "code" / "y"
+        cwd.mkdir(parents=True)
+        projects_root = tmp_path / ".claude" / "projects"
+        slug = "-" + str(cwd).strip("/").replace("/", "-")
+        slug_dir = projects_root / slug
+        slug_dir.mkdir(parents=True)
+        jsonl = slug_dir / f"{session_uuid}.jsonl"
+        jsonl.write_text("{}\n")
+
+        fake_panes = [Pane(pane_id="%42", pane_pid=99100, cwd=str(cwd))]
+
+        with patch("claude_resume.supervisor.list_panes", return_value=fake_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=True):
+            discovered = scan_workbench(
+                session_name="claude-work",
+                projects_root=projects_root,
+            )
+        assert len(discovered) == 1
+        d = discovered[0]
+        assert d.pane.pane_id == "%42"
+        assert d.jsonl_path == jsonl
+        assert d.session_uuid == session_uuid
+
+    def test_ignores_pane_without_claude(self, tmp_path: Path):
+        fake_panes = [Pane(pane_id="%42", pane_pid=99100, cwd="/tmp")]
+        with patch("claude_resume.supervisor.list_panes", return_value=fake_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=False):
+            assert scan_workbench("claude-work", tmp_path) == []
+
+    def test_skips_pane_when_no_jsonl_exists_yet(self, tmp_path: Path):
+        cwd = tmp_path / "Users" / "x"
+        cwd.mkdir(parents=True)
+        fake_panes = [Pane(pane_id="%42", pane_pid=99100, cwd=str(cwd))]
+        with patch("claude_resume.supervisor.list_panes", return_value=fake_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=True):
+            # projects root exists but has no slug dir yet
+            projects_root = tmp_path / ".claude" / "projects"
+            projects_root.mkdir(parents=True)
+            assert scan_workbench("claude-work", projects_root) == []
