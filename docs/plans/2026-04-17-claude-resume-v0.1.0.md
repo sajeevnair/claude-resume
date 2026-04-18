@@ -2377,6 +2377,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_resume.discovery import cwd_to_slug
 from claude_resume.notify import NoopNotifier
 from claude_resume.state import load_state
 from claude_resume.supervisor import run_supervisor
@@ -2388,17 +2389,24 @@ TMUX_AVAILABLE = shutil.which("tmux") is not None
 @pytest.mark.skipif(not TMUX_AVAILABLE, reason="tmux not installed")
 class TestFakeClaudeEndToEnd:
     def test_discovers_pane_with_fake_claude(self, tmp_path: Path):
-        # Spin up a throwaway tmux session running fake-claude in a pane.
+        # Spin up a throwaway tmux session whose pane cwd is project_dir,
+        # so scan_workbench's cwd_to_slug(pane.cwd) maps to the JSONL we stage.
         session = "cr-integration-test"
         subprocess.run(["tmux", "kill-session", "-t", session], check=False, capture_output=True)
-        subprocess.run(["tmux", "new-session", "-d", "-s", session], check=True)
 
         try:
-            project_dir = tmp_path / "fakeproj"
+            # Resolve paths to match what tmux reports back via pane_current_path
+            # (macOS /var/folders → /private/var/folders symlink resolution).
+            project_dir = (tmp_path / "fakeproj").resolve()
             project_dir.mkdir()
-            projects_root = tmp_path / ".claude" / "projects"
+            projects_root = (tmp_path / ".claude" / "projects").resolve()
             projects_root.mkdir(parents=True)
-            slug = "-" + str(project_dir).strip("/").replace("/", "-")
+            slug = cwd_to_slug(project_dir)
+
+            subprocess.run(
+                ["tmux", "new-session", "-d", "-s", session, "-c", str(project_dir)],
+                check=True,
+            )
 
             script = Path(__file__).parent.parent / "scripts" / "fake-claude.sh"
             # Launch fake-claude in the pane. It creates a JSONL with activity.
