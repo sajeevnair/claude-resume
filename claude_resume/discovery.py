@@ -44,17 +44,22 @@ def latest_jsonl_for_slug(projects_root: Path, slug: str) -> Path | None:
 
 
 def has_claude_child(pane_pid: int) -> bool:
-    """True if the process tree rooted at pane_pid has a direct child running `claude`.
+    """True if pane_pid has a direct child process running `claude`.
 
-    Uses `pgrep -P <pid> -a` which lists pid+command for direct children only.
-    Matches `claude` as a whole command word (not `myclaudeclone`).
+    Uses `pgrep -P <pid> -lf` which lists pid + full argv for direct children
+    only. The `-lf` combination (long output + match against full argv) works
+    identically on macOS BSD pgrep and Linux procps-ng. We match `claude` as
+    a whole command word (not `myclaudeclone` and not `claude-mem`).
     """
-    result = subprocess.run(
-        ["pgrep", "-P", str(pane_pid), "-a"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["pgrep", "-P", str(pane_pid), "-lf"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (FileNotFoundError, OSError):
+        return False
     # pgrep returns 1 when no matches; anything else is fine
     if result.returncode not in (0, 1):
         return False

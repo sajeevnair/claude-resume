@@ -417,12 +417,18 @@ from claude_resume.discovery import has_claude_child
 
 class TestHasClaudeChild:
     def test_returns_true_when_claude_is_a_child(self):
-        # pgrep -P <pid> -a returns "pid command_with_args"
+        # pgrep -P <pid> -lf returns "pid command_with_args"
         mock_output = "99234 claude\n99235 bash\n"
         with patch("subprocess.run") as mock_run:
             mock_run.return_value.stdout = mock_output
             mock_run.return_value.returncode = 0
             assert has_claude_child(99100) is True
+            mock_run.assert_called_once_with(
+                ["pgrep", "-P", "99100", "-lf"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
     def test_returns_false_when_no_children(self):
         with patch("subprocess.run") as mock_run:
@@ -448,6 +454,28 @@ class TestHasClaudeChild:
             mock_run.return_value.stdout = "99234 claude --resume abc-123\n"
             mock_run.return_value.returncode = 0
             assert has_claude_child(99100) is True
+
+    def test_returns_false_on_pid_only_lines(self):
+        # macOS BSD pgrep with the wrong flag (-a) emits pid-only lines.
+        # Guard against anyone re-introducing `-a`: pid-only lines must
+        # never be treated as a claude match.
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = "99234\n99235\n"
+            mock_run.return_value.returncode = 0
+            assert has_claude_child(99100) is False
+
+    def test_returns_false_on_pgrep_error(self):
+        # Any returncode other than 0 (match) or 1 (no match) is an error.
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = ""
+            mock_run.return_value.returncode = 2
+            assert has_claude_child(99100) is False
+
+    def test_returns_false_when_pgrep_missing(self):
+        # A missing pgrep binary / PATH issue must not crash the daemon.
+        with patch("subprocess.run") as mock_run:
+            mock_run.side_effect = FileNotFoundError("pgrep not on PATH")
+            assert has_claude_child(99100) is False
 ```
 
 - [ ] **Step 2: Run test, verify it fails**
@@ -465,17 +493,22 @@ _CLAUDE_CMD = re.compile(r"(?:^|/)claude(?:\s|$)")
 
 
 def has_claude_child(pane_pid: int) -> bool:
-    """True if the process tree rooted at pane_pid has a direct child running `claude`.
+    """True if pane_pid has a direct child process running `claude`.
 
-    Uses `pgrep -P <pid> -a` which lists pid+command for direct children only.
-    Matches `claude` as a whole command word (not `myclaudeclone`).
+    Uses `pgrep -P <pid> -lf` which lists pid + full argv for direct children
+    only. The `-lf` combination (long output + match against full argv) works
+    identically on macOS BSD pgrep and Linux procps-ng. We match `claude` as
+    a whole command word (not `myclaudeclone` and not `claude-mem`).
     """
-    result = subprocess.run(
-        ["pgrep", "-P", str(pane_pid), "-a"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["pgrep", "-P", str(pane_pid), "-lf"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (FileNotFoundError, OSError):
+        return False
     # pgrep returns 1 when no matches; anything else is fine
     if result.returncode not in (0, 1):
         return False
@@ -493,12 +526,12 @@ def has_claude_child(pane_pid: int) -> bool:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_discovery.py::TestHasClaudeChild -v`
-Expected: 5 PASSED
+Expected: 8 PASSED
 
 - [ ] **Step 5: Run the full test suite to confirm no regressions**
 
 Run: `pytest -v`
-Expected: all tests PASS (16 so far)
+Expected: all tests PASS (19 so far)
 
 - [ ] **Step 6: Commit**
 
