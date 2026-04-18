@@ -1,17 +1,28 @@
 """Supervisor daemon: pane scanner + JSONL watcher + resume orchestration."""
 from __future__ import annotations
 
+import fcntl
+import logging
+import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time as _time
 from typing import Callable, Optional
 
+from watchdog.events import FileModifiedEvent, FileSystemEventHandler
+from watchdog.observers import Observer
+
 from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
-from claude_resume.notify import Notifier
-from claude_resume.state import load_state, save_state
+from claude_resume.notify import Notifier, OsaScriptNotifier
+from claude_resume.state import SupervisorHeartbeat, TrackedPane, load_state, prune_panes, save_state
 from claude_resume.tmux import Pane, list_panes
+from claude_resume.wake import schedule_wake
+
+
+log = logging.getLogger("claude_resume.supervisor")
 
 
 LIMIT_RE = re.compile(r"Claude AI usage limit reached\|(\d{10})")
@@ -159,3 +170,123 @@ def handle_limit_hit(
         title="claude-resume",
         message=f"pane {pane_id}: resumed",
     )
+
+
+class _LimitHitHandler(FileSystemEventHandler):
+    def __init__(self, state_path: Path, notifier: Notifier):
+        self._state_path = state_path
+        self._notifier = notifier
+
+    def on_modified(self, event):
+        if event.is_directory:
+            return
+        path = Path(event.src_path)
+        state = load_state(self._state_path)
+        # Find which tracked pane owns this JSONL.
+        matched: Optional[TrackedPane] = None
+        for pane in state.tracked_panes.values():
+            if Path(pane.jsonl_path) == path:
+                matched = pane
+                break
+        if matched is None:
+            return
+        reset_at = find_limit_reset_in_tail(path)
+        if reset_at is None:
+            return
+        # Avoid handling the same marker twice (marker is the tail's last match;
+        # we re-fire only if last_reset_at differs from what we see now).
+        if matched.last_reset_at == reset_at.isoformat():
+            return
+        log.info("limit hit on pane %s, reset at %s", matched.pane_id, reset_at)
+        t = threading.Thread(
+            target=handle_limit_hit,
+            kwargs=dict(
+                state_path=self._state_path,
+                pane_id=matched.pane_id,
+                reset_at=reset_at,
+                notifier=self._notifier,
+                schedule_wake_fn=schedule_wake,
+                resume_fn=lambda pid, uuid: execute_resume(pane_id=pid, session_uuid=uuid),
+            ),
+            daemon=True,
+        )
+        t.start()
+
+
+def _acquire_lock(pid_path: Path):
+    """Acquire an exclusive flock on pid_path. Raises RuntimeError if another supervisor holds it."""
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(pid_path, "w")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        raise RuntimeError(f"supervisor already running (lock held on {pid_path})")
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh  # caller keeps this open for process lifetime
+
+
+def run_supervisor(
+    *,
+    state_dir: Path,
+    workbench_session: str,
+    projects_root: Path,
+    scan_interval_seconds: float = 5.0,
+    notifier: Optional[Notifier] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> None:
+    """Main daemon loop. Blocks until stop_event is set (for tests) or SIGINT."""
+    state_path = state_dir / "state.json"
+    pid_path = state_dir / "supervisor.pid"
+    notifier = notifier or OsaScriptNotifier()
+    stop_event = stop_event or threading.Event()
+
+    _lock_fh = _acquire_lock(pid_path)
+    log.info("supervisor started (pid=%s)", os.getpid())
+
+    # Record supervisor heartbeat in state
+    now_iso = datetime.now().astimezone().isoformat()
+    state = load_state(state_path)
+    state.supervisor = SupervisorHeartbeat(
+        pid=os.getpid(), started_at=now_iso, last_heartbeat_at=now_iso
+    )
+    save_state(state_path, state)
+
+    # watchdog observer on ~/.claude/projects
+    handler = _LimitHitHandler(state_path=state_path, notifier=notifier)
+    observer = Observer()
+    observer.schedule(handler, str(projects_root), recursive=True)
+    observer.start()
+
+    try:
+        while not stop_event.wait(scan_interval_seconds):
+            # Pane scan
+            discovered = scan_workbench(workbench_session, projects_root)
+            state = load_state(state_path)
+            active_ids = {d.pane.pane_id for d in discovered}
+            state = prune_panes(state, active_ids)
+            for d in discovered:
+                existing = state.tracked_panes.get(d.pane.pane_id)
+                first_seen = existing.first_seen_at if existing else datetime.now().astimezone().isoformat()
+                state.tracked_panes[d.pane.pane_id] = TrackedPane(
+                    pane_id=d.pane.pane_id,
+                    tmux_session=workbench_session,
+                    tmux_window=workbench_session,  # simplified for v0.1; refine later
+                    cwd=d.pane.cwd,
+                    project_slug=d.project_slug,
+                    session_uuid=d.session_uuid,
+                    jsonl_path=str(d.jsonl_path),
+                    first_seen_at=first_seen,
+                    last_limit_hit_at=existing.last_limit_hit_at if existing else None,
+                    last_reset_at=existing.last_reset_at if existing else None,
+                    last_resumed_at=existing.last_resumed_at if existing else None,
+                    resume_count=existing.resume_count if existing else 0,
+                )
+            if state.supervisor:
+                state.supervisor.last_heartbeat_at = datetime.now().astimezone().isoformat()
+            save_state(state_path, state)
+    finally:
+        observer.stop()
+        observer.join(timeout=2)
+        log.info("supervisor shutting down")

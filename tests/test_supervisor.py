@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 from claude_resume.discovery import cwd_to_slug
 from claude_resume.notify import NoopNotifier
-from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, handle_limit_hit, parse_reset_timestamp, scan_workbench
+from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, handle_limit_hit, parse_reset_timestamp, run_supervisor, scan_workbench
 from claude_resume.tmux import Pane
 
 
@@ -186,3 +187,44 @@ class TestHandleLimitHit:
         assert reloaded.tracked_panes["%42"].resume_count == 1
         assert reloaded.tracked_panes["%42"].last_resumed_at is not None
         assert reloaded.tracked_panes["%42"].last_limit_hit_at is not None
+
+
+class TestRunSupervisorSmoke:
+    def test_single_scan_iteration_and_shutdown(self, tmp_path: Path, session_uuid: str, monkeypatch):
+        # Stage a workbench with one pane running claude in a project that has a JSONL.
+        cwd = tmp_path / "proj"
+        cwd.mkdir()
+        projects_root = tmp_path / "projects"
+        projects_root.mkdir()
+        # Use the real slug function; hand-rolled `/`→`-` breaks on macOS
+        # where tmp_path contains `_`.
+        slug = cwd_to_slug(cwd)
+        slug_dir = projects_root / slug
+        slug_dir.mkdir()
+        jsonl = slug_dir / f"{session_uuid}.jsonl"
+        jsonl.write_text("{}\n")
+
+        state_dir = tmp_path / "claude-resume"
+        stop = threading.Event()
+        # Stop the loop after first scan completes.
+        def _list_panes(name):
+            stop.set()
+            return [Pane(pane_id="%42", pane_pid=99100, cwd=str(cwd))]
+
+        with patch("claude_resume.supervisor.list_panes", side_effect=_list_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=True), \
+             patch("claude_resume.supervisor.Observer"):  # skip real filesystem observer
+            run_supervisor(
+                state_dir=state_dir,
+                workbench_session="claude-work",
+                projects_root=projects_root,
+                scan_interval_seconds=0.05,
+                notifier=NoopNotifier(),
+                stop_event=stop,
+            )
+
+        # After the loop, state should have one tracked pane.
+        from claude_resume.state import load_state
+        reloaded = load_state(state_dir / "state.json")
+        assert "%42" in reloaded.tracked_panes
+        assert reloaded.tracked_panes["%42"].session_uuid == session_uuid
