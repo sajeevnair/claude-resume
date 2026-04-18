@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from claude_resume.discovery import cwd_to_slug
 from claude_resume.supervisor import LIMIT_RE, find_limit_reset_in_tail, parse_reset_timestamp, scan_workbench
 from claude_resume.tmux import Pane
 
@@ -63,7 +64,9 @@ class TestScanWorkbench:
         cwd = tmp_path / "Users" / "x" / "code" / "y"
         cwd.mkdir(parents=True)
         projects_root = tmp_path / ".claude" / "projects"
-        slug = "-" + str(cwd).strip("/").replace("/", "-")
+        # Use the real slug function so the test is platform-independent;
+        # hand-rolled `/`→`-` breaks on macOS where tmp_path contains `_`.
+        slug = cwd_to_slug(cwd)
         slug_dir = projects_root / slug
         slug_dir.mkdir(parents=True)
         jsonl = slug_dir / f"{session_uuid}.jsonl"
