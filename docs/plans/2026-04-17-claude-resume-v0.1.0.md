@@ -180,7 +180,7 @@ def sample_jsonl_lines():
 
 - [ ] **Step 4: Write `tests/fixtures/limit_line.jsonl`**
 
-This is a captured real-world sample of the limit marker. Format per spec §1: `Claude AI usage limit reached|<unix_timestamp>`. The line may be wrapped in a JSON envelope or appear as a raw message — v0.1.0 regex matches either. Reset timestamp below = 2026-04-17T01:00:00Z.
+This is a captured real-world sample of the limit marker. Format per spec §1: `Claude AI usage limit reached|<unix_timestamp>`. The line may be wrapped in a JSON envelope or appear as a raw message — v0.1.0 regex matches either. Reset timestamp below = 2026-04-16T01:00:00Z.
 
 ```
 {"role":"user","content":"keep going"}
@@ -1393,9 +1393,9 @@ class TestLimitRegex:
 
 class TestParseResetTimestamp:
     def test_parses_unix_timestamp_to_utc(self):
-        # 1776301200 == 2026-04-17T01:00:00Z
+        # 1776301200 == 2026-04-16T01:00:00Z
         dt = parse_reset_timestamp("1776301200")
-        assert dt == datetime(2026, 4, 17, 1, 0, 0, tzinfo=timezone.utc)
+        assert dt == datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
 
 
 class TestFindLimitResetInTail:
@@ -1411,7 +1411,7 @@ class TestFindLimitResetInTail:
             '{"role":"system","error":"Claude AI usage limit reached|1776301200"}\n'
         )
         dt = find_limit_reset_in_tail(p)
-        assert dt == datetime(2026, 4, 17, 1, 0, 0, tzinfo=timezone.utc)
+        assert dt == datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
 
     def test_handles_missing_file(self, tmp_path: Path):
         assert find_limit_reset_in_tail(tmp_path / "missing.jsonl") is None
@@ -1740,7 +1740,7 @@ class TestHandleLimitHit:
         save_state(state_path, state)
 
         notifier = NoopNotifier()
-        reset_at = datetime(2026, 4, 17, 1, 0, 0, tzinfo=timezone.utc)
+        reset_at = datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
         schedule_calls: list[datetime] = []
         resume_calls: list[tuple[str, str]] = []
         sleep_calls: list[float] = []
