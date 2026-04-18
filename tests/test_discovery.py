@@ -1,6 +1,7 @@
+import time
 from pathlib import Path
 
-from claude_resume.discovery import cwd_to_slug
+from claude_resume.discovery import cwd_to_slug, latest_jsonl_for_slug
 
 
 class TestCwdToSlug:
@@ -32,3 +33,44 @@ class TestCwdToSlug:
         import pytest
         with pytest.raises(ValueError):
             cwd_to_slug(Path("relative/path"))
+
+
+class TestLatestJsonlForSlug:
+    def test_returns_none_when_no_dir(self, tmp_path):
+        result = latest_jsonl_for_slug(tmp_path, "-nonexistent-slug")
+        assert result is None
+
+    def test_returns_none_when_dir_empty(self, tmp_path):
+        slug_dir = tmp_path / "-some-slug"
+        slug_dir.mkdir()
+        assert latest_jsonl_for_slug(tmp_path, "-some-slug") is None
+
+    def test_returns_only_jsonl_file(self, tmp_path):
+        slug_dir = tmp_path / "-my-slug"
+        slug_dir.mkdir()
+        f = slug_dir / "abc-123.jsonl"
+        f.write_text("{}\n")
+        result = latest_jsonl_for_slug(tmp_path, "-my-slug")
+        assert result == f
+
+    def test_returns_most_recently_modified(self, tmp_path):
+        slug_dir = tmp_path / "-my-slug"
+        slug_dir.mkdir()
+        older = slug_dir / "older.jsonl"
+        newer = slug_dir / "newer.jsonl"
+        older.write_text("{}\n")
+        time.sleep(0.02)  # mtime resolution guard
+        newer.write_text("{}\n")
+        result = latest_jsonl_for_slug(tmp_path, "-my-slug")
+        assert result == newer
+
+    def test_ignores_non_jsonl_files(self, tmp_path):
+        slug_dir = tmp_path / "-my-slug"
+        slug_dir.mkdir()
+        not_jsonl = slug_dir / "note.txt"
+        not_jsonl.write_text("hi")
+        time.sleep(0.02)
+        jsonl = slug_dir / "real.jsonl"
+        jsonl.write_text("{}\n")
+        result = latest_jsonl_for_slug(tmp_path, "-my-slug")
+        assert result == jsonl

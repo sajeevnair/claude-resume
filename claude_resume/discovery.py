@@ -25,3 +25,17 @@ def cwd_to_slug(cwd: Path) -> str:
         raise ValueError(f"cwd must be absolute, got: {cwd}")
     s = str(cwd)
     return _NON_ALNUM.sub("-", s)
+
+
+def latest_jsonl_for_slug(projects_root: Path, slug: str) -> Path | None:
+    """Return the most recently modified *.jsonl under <projects_root>/<slug>/.
+
+    Returns None if the directory doesn't exist or has no .jsonl files.
+    """
+    slug_dir = projects_root / slug
+    if not slug_dir.is_dir():
+        return None
+    candidates = list(slug_dir.glob("*.jsonl"))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
