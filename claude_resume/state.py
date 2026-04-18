@@ -1,0 +1,78 @@
+"""State persistence for claude-resume.
+
+State is a JSON file at ~/.claude-resume/state.json, keyed by tmux pane_id.
+Writes are atomic: write to .tmp, fsync, rename.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Optional
+
+
+STATE_VERSION = 2
+
+
+@dataclass
+class TrackedPane:
+    pane_id: str
+    tmux_session: str
+    tmux_window: str
+    cwd: str
+    project_slug: str
+    session_uuid: str
+    jsonl_path: str
+    first_seen_at: str
+    last_limit_hit_at: Optional[str] = None
+    last_reset_at: Optional[str] = None
+    last_resumed_at: Optional[str] = None
+    resume_count: int = 0
+
+
+@dataclass
+class SupervisorHeartbeat:
+    pid: int
+    started_at: str
+    last_heartbeat_at: str
+
+
+@dataclass
+class State:
+    version: int = STATE_VERSION
+    tracked_panes: dict[str, TrackedPane] = field(default_factory=dict)
+    supervisor: Optional[SupervisorHeartbeat] = None
+
+
+def load_state(path: Path) -> State:
+    """Load state from path. Returns a fresh default State if path doesn't exist."""
+    if not path.exists():
+        return State()
+    raw = json.loads(path.read_text())
+    panes = {
+        pid: TrackedPane(**p) for pid, p in raw.get("tracked_panes", {}).items()
+    }
+    supervisor_raw = raw.get("supervisor")
+    supervisor = SupervisorHeartbeat(**supervisor_raw) if supervisor_raw else None
+    return State(
+        version=raw.get("version", STATE_VERSION),
+        tracked_panes=panes,
+        supervisor=supervisor,
+    )
+
+
+def save_state(path: Path, state: State) -> None:
+    """Atomic save: write to <path>.tmp, fsync, rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    payload = {
+        "version": state.version,
+        "tracked_panes": {pid: asdict(p) for pid, p in state.tracked_panes.items()},
+        "supervisor": asdict(state.supervisor) if state.supervisor else None,
+    }
+    with tmp.open("w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
