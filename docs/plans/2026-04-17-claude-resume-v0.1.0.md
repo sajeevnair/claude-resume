@@ -1894,7 +1894,7 @@ import os
 import threading
 from datetime import datetime
 
-from watchdog.events import FileModifiedEvent, FileSystemEventHandler
+from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from claude_resume.notify import OsaScriptNotifier
@@ -1975,7 +1975,7 @@ def run_supervisor(
     notifier = notifier or OsaScriptNotifier()
     stop_event = stop_event or threading.Event()
 
-    _lock_fh = _acquire_lock(pid_path)
+    lock_fh = _acquire_lock(pid_path)  # held open for process lifetime to keep flock
     log.info("supervisor started (pid=%s)", os.getpid())
 
     # Record supervisor heartbeat in state

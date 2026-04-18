@@ -12,7 +12,7 @@ from pathlib import Path
 import time as _time
 from typing import Callable, Optional
 
-from watchdog.events import FileModifiedEvent, FileSystemEventHandler
+from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from claude_resume.discovery import cwd_to_slug, has_claude_child, latest_jsonl_for_slug
@@ -242,7 +242,7 @@ def run_supervisor(
     notifier = notifier or OsaScriptNotifier()
     stop_event = stop_event or threading.Event()
 
-    _lock_fh = _acquire_lock(pid_path)
+    lock_fh = _acquire_lock(pid_path)  # held open for process lifetime to keep flock
     log.info("supervisor started (pid=%s)", os.getpid())
 
     # Record supervisor heartbeat in state
