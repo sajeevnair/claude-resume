@@ -76,3 +76,15 @@ def save_state(path: Path, state: State) -> None:
         f.flush()
         os.fsync(f.fileno())
     tmp.replace(path)
+
+
+def prune_panes(state: State, active_pane_ids: set[str]) -> State:
+    """Return a copy of state with tracked_panes restricted to active_pane_ids."""
+    kept = {
+        pid: pane for pid, pane in state.tracked_panes.items() if pid in active_pane_ids
+    }
+    return State(
+        version=state.version,
+        tracked_panes=kept,
+        supervisor=state.supervisor,
+    )
