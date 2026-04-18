@@ -1029,7 +1029,7 @@ def new_session(name: str) -> None:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_tmux.py -v`
-Expected: 8 PASSED
+Expected: 10 PASSED
 
 - [ ] **Step 5: Commit**
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from claude_resume.tmux import Pane, list_panes
+from claude_resume.tmux import Pane, has_session, list_panes, new_session, send_keys
 
 
 class TestListPanes:
@@ -53,3 +53,46 @@ class TestListPanes:
             mock_run.return_value.stdout = ""
             mock_run.return_value.returncode = 0
             assert list_panes("claude-work") == []
+
+
+class TestSendKeys:
+    def test_sends_literal_with_enter(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            send_keys("%42", "claude --resume abc-123", enter=True)
+            mock_run.assert_called_once_with(
+                ["tmux", "send-keys", "-t", "%42", "claude --resume abc-123", "Enter"],
+                check=False,
+            )
+
+    def test_sends_control_c(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            send_keys("%42", "C-c", enter=False)
+            mock_run.assert_called_once_with(
+                ["tmux", "send-keys", "-t", "%42", "C-c"],
+                check=False,
+            )
+
+
+class TestHasSession:
+    def test_true_when_session_exists(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            assert has_session("claude-work") is True
+
+    def test_false_when_session_missing(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 1
+            assert has_session("claude-work") is False
+
+
+class TestNewSession:
+    def test_creates_detached_session(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            new_session("claude-work")
+            mock_run.assert_called_once_with(
+                ["tmux", "new-session", "-d", "-s", "claude-work"],
+                check=False,
+            )

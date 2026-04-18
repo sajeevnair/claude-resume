@@ -41,3 +41,29 @@ def list_panes(session_name: str) -> list[Pane]:
             continue
         panes.append(Pane(pane_id=parts[0], pane_pid=pid, cwd=parts[2]))
     return panes
+
+
+def send_keys(pane_id: str, keys: str, *, enter: bool) -> None:
+    """Send keystrokes to a tmux pane. If enter=True, append a literal Enter keypress."""
+    argv = ["tmux", "send-keys", "-t", pane_id, keys]
+    if enter:
+        argv.append("Enter")
+    subprocess.run(argv, check=False)
+
+
+def has_session(name: str) -> bool:
+    """True if a tmux session with the given name exists."""
+    result = subprocess.run(
+        ["tmux", "has-session", "-t", name],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def new_session(name: str) -> None:
+    """Create a new detached tmux session with the given name."""
+    subprocess.run(
+        ["tmux", "new-session", "-d", "-s", name],
+        check=False,
+    )
