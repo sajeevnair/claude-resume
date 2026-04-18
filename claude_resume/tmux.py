@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass
 
 
-_LIST_PANES_FORMAT = r"#{pane_id}\t#{pane_pid}\t#{pane_current_path}"
+_LIST_PANES_FORMAT = "#{pane_id}\t#{pane_pid}\t#{pane_current_path}"
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ class Pane:
 def list_panes(session_name: str) -> list[Pane]:
     """List all panes in the given tmux session. Returns [] if session doesn't exist."""
     result = subprocess.run(
-        ["tmux", "list-panes", "-a", "-t", session_name, "-F", _LIST_PANES_FORMAT],
+        ["tmux", "list-panes", "-s", "-t", session_name, "-F", _LIST_PANES_FORMAT],
         capture_output=True,
         text=True,
         check=False,
@@ -35,5 +35,9 @@ def list_panes(session_name: str) -> list[Pane]:
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
-        panes.append(Pane(pane_id=parts[0], pane_pid=int(parts[1]), cwd=parts[2]))
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        panes.append(Pane(pane_id=parts[0], pane_pid=pid, cwd=parts[2]))
     return panes

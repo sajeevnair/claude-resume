@@ -805,10 +805,10 @@ from claude_resume.tmux import Pane, list_panes
 
 class TestListPanes:
     def test_parses_tmux_output(self):
-        # tmux -F '#{pane_id} #{pane_pid} #{pane_current_path}' output:
+        # tmux -F '#{pane_id}\t#{pane_pid}\t#{pane_current_path}' output (real tabs):
         mock_output = (
-            "%42 99100 /Users/sajeevnair/code/unisync-QUS-373\n"
-            "%43 99101 /Users/sajeevnair/code/ap-local\n"
+            "%42\t99100\t/Users/sajeevnair/code/unisync-QUS-373\n"
+            "%43\t99101\t/Users/sajeevnair/code/ap-local\n"
         )
         with patch("subprocess.run") as mock_run:
             mock_run.return_value.stdout = mock_output
@@ -818,6 +818,14 @@ class TestListPanes:
                 Pane(pane_id="%42", pane_pid=99100, cwd="/Users/sajeevnair/code/unisync-QUS-373"),
                 Pane(pane_id="%43", pane_pid=99101, cwd="/Users/sajeevnair/code/ap-local"),
             ]
+            # Pin the argv so neither the -s scoping flag nor the real-tab format
+            # can regress without tripping the test.
+            mock_run.assert_called_once_with(
+                ["tmux", "list-panes", "-s", "-t", "claude-work", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_path}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
     def test_returns_empty_list_when_session_missing(self):
         # tmux returns non-zero exit when session doesn't exist
@@ -828,7 +836,7 @@ class TestListPanes:
             assert list_panes("claude-work") == []
 
     def test_handles_cwd_with_spaces(self):
-        # tmux uses a space separator in our format string; cwd might have spaces.
+        # tmux uses a tab separator in our format string; cwd might have spaces.
         # We use a unique delimiter via -F to avoid ambiguity.
         mock_output = "%42\t99100\t/Users/x/my project\n"
         with patch("subprocess.run") as mock_run:
@@ -836,6 +844,19 @@ class TestListPanes:
             mock_run.return_value.returncode = 0
             panes = list_panes("claude-work")
             assert panes == [Pane(pane_id="%42", pane_pid=99100, cwd="/Users/x/my project")]
+
+    def test_returns_empty_on_malformed_pid(self):
+        mock_output = "%42\tnot-a-pid\t/Users/x\n"
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = mock_output
+            mock_run.return_value.returncode = 0
+            assert list_panes("claude-work") == []
+
+    def test_returns_empty_when_session_has_no_panes(self):
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value.stdout = ""
+            mock_run.return_value.returncode = 0
+            assert list_panes("claude-work") == []
 ```
 
 - [ ] **Step 2: Run test, verify it fails**
@@ -856,12 +877,13 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
-from typing import Optional
 
 
 # Tab is the safest delimiter because tmux doesn't insert tabs into format
-# output and filesystem paths can't contain tabs on macOS.
-_LIST_PANES_FORMAT = r"#{pane_id}\t#{pane_pid}\t#{pane_current_path}"
+# output and filesystem paths can't contain tabs on macOS. NOTE: must NOT be a
+# raw string — tmux does not interpret "\t" as an escape, so Python has to send
+# a real tab character.
+_LIST_PANES_FORMAT = "#{pane_id}\t#{pane_pid}\t#{pane_current_path}"
 
 
 @dataclass(frozen=True)
@@ -873,8 +895,10 @@ class Pane:
 
 def list_panes(session_name: str) -> list[Pane]:
     """List all panes in the given tmux session. Returns [] if session doesn't exist."""
+    # -s scopes to the given session. -a would ignore -t and list every pane
+    # on the server, which is not what we want.
     result = subprocess.run(
-        ["tmux", "list-panes", "-a", "-t", session_name, "-F", _LIST_PANES_FORMAT],
+        ["tmux", "list-panes", "-s", "-t", session_name, "-F", _LIST_PANES_FORMAT],
         capture_output=True,
         text=True,
         check=False,
@@ -886,14 +910,19 @@ def list_panes(session_name: str) -> list[Pane]:
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
-        panes.append(Pane(pane_id=parts[0], pane_pid=int(parts[1]), cwd=parts[2]))
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            # Malformed line; skip rather than crash the supervisor.
+            continue
+        panes.append(Pane(pane_id=parts[0], pane_pid=pid, cwd=parts[2]))
     return panes
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_tmux.py -v`
-Expected: 3 PASSED
+Expected: 5 PASSED
 
 - [ ] **Step 5: Commit**
 
