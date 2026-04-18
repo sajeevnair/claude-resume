@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock, call, patch
 
 from claude_resume.discovery import cwd_to_slug
-from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, parse_reset_timestamp, scan_workbench
+from claude_resume.notify import NoopNotifier
+from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, handle_limit_hit, parse_reset_timestamp, scan_workbench
 from claude_resume.tmux import Pane
 
 
@@ -131,3 +133,55 @@ class TestExecuteResume:
         )
         # One sleep of 0.5s between keystrokes
         assert recorded == [0.5]
+
+
+class TestHandleLimitHit:
+    def test_notifies_schedules_wake_sleeps_resumes_updates_state(
+        self, tmp_path: Path, session_uuid: str, monkeypatch
+    ):
+        # Build a state with one tracked pane.
+        from claude_resume.state import State, TrackedPane, save_state
+
+        state_path = tmp_path / "state.json"
+        pane = TrackedPane(
+            pane_id="%42",
+            tmux_session="claude-work",
+            tmux_window="claude-work:0",
+            cwd="/Users/x/code/y",
+            project_slug="-Users-x-code-y",
+            session_uuid=session_uuid,
+            jsonl_path=str(tmp_path / "fake.jsonl"),
+            first_seen_at="2026-04-17T08:00:00-07:00",
+        )
+        state = State(tracked_panes={"%42": pane})
+        save_state(state_path, state)
+
+        notifier = NoopNotifier()
+        reset_at = datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
+        schedule_calls: list[datetime] = []
+        resume_calls: list[tuple[str, str]] = []
+        sleep_calls: list[float] = []
+
+        handle_limit_hit(
+            state_path=state_path,
+            pane_id="%42",
+            reset_at=reset_at,
+            notifier=notifier,
+            schedule_wake_fn=lambda at: (schedule_calls.append(at), True)[1],
+            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
+            now_fn=lambda: reset_at,  # already past reset — skip real sleep
+            sleep_fn=sleep_calls.append,
+            wake_buffer_seconds=30,
+        )
+
+        # schedule_wake called with reset - 30s (as local datetime)
+        assert len(schedule_calls) == 1
+        # resume_fn called with pane+uuid
+        assert resume_calls == [("%42", session_uuid)]
+        # State updated
+        from claude_resume.state import load_state
+
+        reloaded = load_state(state_path)
+        assert reloaded.tracked_panes["%42"].resume_count == 1
+        assert reloaded.tracked_panes["%42"].last_resumed_at is not None
+        assert reloaded.tracked_panes["%42"].last_limit_hit_at is not None

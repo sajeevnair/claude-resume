@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time as _time
 from typing import Callable, Optional
@@ -93,3 +93,71 @@ def execute_resume(
     send_keys_fn(pane_id, "C-c", enter=False)
     sleep_fn(0.5)
     send_keys_fn(pane_id, f"claude --resume {session_uuid}", enter=True)
+
+
+from claude_resume.state import load_state, save_state  # noqa: E402
+
+
+def handle_limit_hit(
+    *,
+    state_path: Path,
+    pane_id: str,
+    reset_at: datetime,  # aware UTC
+    notifier,
+    schedule_wake_fn: Callable[[datetime], bool],
+    resume_fn: Callable[[str, str], None],
+    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    sleep_fn: Callable[[float], None] = _time.sleep,
+    wake_buffer_seconds: int = 30,
+) -> None:
+    """Full hot-path handler for a single limit hit on a tracked pane.
+
+    Steps:
+      1. Look up tracked pane; record last_limit_hit_at + last_reset_at.
+      2. Schedule wake for (reset - buffer), local time.
+      3. Notify "limit_hit".
+      4. Sleep until reset.
+      5. Call resume_fn(pane_id, session_uuid).
+      6. Record last_resumed_at, increment resume_count.
+      7. Notify "resumed".
+
+    All scheduling/sleep/resume are injected for testability.
+    """
+    state = load_state(state_path)
+    pane = state.tracked_panes.get(pane_id)
+    if pane is None:
+        return  # pane was pruned between JSONL event and handling
+
+    pane.last_limit_hit_at = now_fn().isoformat()
+    pane.last_reset_at = reset_at.isoformat()
+    save_state(state_path, state)
+
+    wake_at = (reset_at - timedelta(seconds=wake_buffer_seconds)).astimezone()
+    schedule_wake_fn(wake_at)
+
+    notifier.notify(
+        event="limit_hit",
+        title="claude-resume",
+        message=f"pane {pane_id} ({pane.cwd}): limit hit, resuming at {reset_at.astimezone().strftime('%-I:%M%p').lower()}",
+    )
+
+    # Sleep until reset.
+    remaining = (reset_at - now_fn()).total_seconds()
+    if remaining > 0:
+        sleep_fn(remaining)
+
+    resume_fn(pane_id, pane.session_uuid)
+
+    # Reload state (file may have changed during sleep)
+    state = load_state(state_path)
+    pane = state.tracked_panes.get(pane_id)
+    if pane is not None:
+        pane.last_resumed_at = now_fn().isoformat()
+        pane.resume_count += 1
+        save_state(state_path, state)
+
+    notifier.notify(
+        event="resumed",
+        title="claude-resume",
+        message=f"pane {pane_id}: resumed",
+    )
