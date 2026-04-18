@@ -1906,7 +1906,7 @@ log = logging.getLogger("claude_resume.supervisor")
 
 
 class _LimitHitHandler(FileSystemEventHandler):
-    def __init__(self, state_path: Path, notifier, scan_interval: float):
+    def __init__(self, state_path: Path, notifier: Notifier):
         self._state_path = state_path
         self._notifier = notifier
 
@@ -1987,7 +1987,7 @@ def run_supervisor(
     save_state(state_path, state)
 
     # watchdog observer on ~/.claude/projects
-    handler = _LimitHitHandler(state_path=state_path, notifier=notifier, scan_interval=scan_interval_seconds)
+    handler = _LimitHitHandler(state_path=state_path, notifier=notifier)
     observer = Observer()
     observer.schedule(handler, str(projects_root), recursive=True)
     observer.start()
@@ -2044,7 +2044,9 @@ class TestRunSupervisorSmoke:
         cwd.mkdir()
         projects_root = tmp_path / "projects"
         projects_root.mkdir()
-        slug = "-" + str(cwd).strip("/").replace("/", "-")
+        # Use the real slug function; hand-rolled `/`→`-` breaks on macOS
+        # where tmp_path contains `_`.
+        slug = cwd_to_slug(cwd)
         slug_dir = projects_root / slug
         slug_dir.mkdir()
         jsonl = slug_dir / f"{session_uuid}.jsonl"
