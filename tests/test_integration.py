@@ -45,10 +45,19 @@ class TestFakeClaudeEndToEnd:
                 check=True,
             )
 
-            script = Path(__file__).parent.parent / "scripts" / "fake-claude.sh"
+            # `has_claude_child` deliberately matches only `claude` as a whole
+            # command word (not `fake-claude.sh`, to avoid collisions with
+            # `claude-mem` etc.). Symlink the fake into a dir as `claude`,
+            # mirroring what users have on PATH in production.
+            bin_dir = (tmp_path / "bin").resolve()
+            bin_dir.mkdir()
+            fake = Path(__file__).parent.parent / "scripts" / "fake-claude.sh"
+            claude = bin_dir / "claude"
+            claude.symlink_to(fake)
+
             # Launch fake-claude in the pane. It creates a JSONL with activity.
             subprocess.run(
-                ["tmux", "send-keys", "-t", session, f"{script} {projects_root}/{slug}", "Enter"],
+                ["tmux", "send-keys", "-t", session, f"{claude} {projects_root}/{slug}", "Enter"],
                 check=True,
             )
             # Wait for the JSONL to appear.
