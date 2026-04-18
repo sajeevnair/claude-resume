@@ -20,6 +20,14 @@ class TestCwdToSlug:
         # Spaces in the middle of a segment become `-` as well.
         assert cwd_to_slug(Path("/Users/sajeev/my project")) == "-Users-sajeev-my-project"
 
+    def test_consecutive_punctuation_emits_multiple_dashes(self):
+        # Real Claude Code replaces each non-alnum char individually rather
+        # than collapsing runs. `/.` -> `--`, not `-`.
+        assert cwd_to_slug(Path("/Users/x/.claude-mem")) == "-Users-x--claude-mem"
+        assert cwd_to_slug(Path("/Users/x/.claude/worktrees")) == (
+            "-Users-x--claude-worktrees"
+        )
+
     def test_relative_path_raises(self):
         import pytest
         with pytest.raises(ValueError):

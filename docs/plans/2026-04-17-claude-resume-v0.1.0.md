@@ -236,6 +236,14 @@ class TestCwdToSlug:
         # Spaces in the middle of a segment become `-` as well.
         assert cwd_to_slug(Path("/Users/sajeev/my project")) == "-Users-sajeev-my-project"
 
+    def test_consecutive_punctuation_emits_multiple_dashes(self):
+        # Real Claude Code replaces each non-alnum char individually rather
+        # than collapsing runs. `/.` -> `--`, not `-`.
+        assert cwd_to_slug(Path("/Users/x/.claude-mem")) == "-Users-x--claude-mem"
+        assert cwd_to_slug(Path("/Users/x/.claude/worktrees")) == (
+            "-Users-x--claude-worktrees"
+        )
+
     def test_relative_path_raises(self):
         import pytest
         with pytest.raises(ValueError):
@@ -262,15 +270,17 @@ import re
 from pathlib import Path
 
 
-_NON_ALNUM = re.compile(r"[^A-Za-z0-9]+")
+_NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 
 def cwd_to_slug(cwd: Path) -> str:
     """Convert an absolute filesystem path to Claude Code's project slug format.
 
     Claude Code stores session logs at ~/.claude/projects/<slug>/, where <slug>
-    is the absolute path with every run of non-alphanumeric characters collapsed
-    to a single dash. e.g. /Users/x/code/y -> -Users-x-code-y
+    is the absolute path with every non-alphanumeric character replaced by a
+    single dash (per-character, not run-collapsing). e.g.
+      /Users/x/code/y       -> -Users-x-code-y
+      /Users/x/.claude-mem  -> -Users-x--claude-mem   (double dash from `/.`)
     """
     if not cwd.is_absolute():
         raise ValueError(f"cwd must be absolute, got: {cwd}")
@@ -281,7 +291,7 @@ def cwd_to_slug(cwd: Path) -> str:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_discovery.py::TestCwdToSlug -v`
-Expected: 5 PASSED
+Expected: 6 PASSED
 
 - [ ] **Step 5: Commit**
 
@@ -488,7 +498,7 @@ Expected: 5 PASSED
 - [ ] **Step 5: Run the full test suite to confirm no regressions**
 
 Run: `pytest -v`
-Expected: all tests PASS (15 so far)
+Expected: all tests PASS (16 so far)
 
 - [ ] **Step 6: Commit**
 
