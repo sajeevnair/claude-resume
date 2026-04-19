@@ -7,7 +7,16 @@ from unittest.mock import MagicMock, call, patch
 
 from claude_resume.discovery import cwd_to_slug
 from claude_resume.notify import NoopNotifier
-from claude_resume.supervisor import LIMIT_RE, execute_resume, find_limit_reset_in_tail, handle_limit_hit, parse_reset_timestamp, run_supervisor, scan_workbench
+from claude_resume.supervisor import (
+    LIMIT_RE,
+    execute_resume,
+    find_limit_reset_in_tail,
+    handle_limit_hit,
+    parse_reset_text,
+    parse_reset_timestamp,
+    run_supervisor,
+    scan_workbench,
+)
 from claude_resume.tmux import Pane
 
 
@@ -228,3 +237,193 @@ class TestRunSupervisorSmoke:
         reloaded = load_state(state_dir / "state.json")
         assert "%42" in reloaded.tracked_panes
         assert reloaded.tracked_panes["%42"].session_uuid == session_uuid
+
+
+# ---------------------------------------------------------------------------
+# New-format rate-limit marker tests (Claude Code v2.1.x)
+#
+# Claude Code changed the rate-limit marker from a legacy
+#   "Claude AI usage limit reached|<unix_ts>"
+# string into a structured synthetic assistant message with top-level
+#   "error": "rate_limit"
+# and natural-language reset text like
+#   "You're out of extra usage · resets 2pm (America/Vancouver)".
+#
+# The old regex never matches the new format, which caused the supervisor to
+# silently miss every limit hit on Apr 19 2026. These tests pin the new
+# behavior against real-world JSONL fixtures harvested from ~/.claude/projects.
+# ---------------------------------------------------------------------------
+
+import json
+
+
+class TestParseResetText:
+    """parse_reset_text('resets 2pm (America/Vancouver)', reference_time=...) -> next UTC datetime."""
+
+    def test_returns_none_for_text_without_marker(self):
+        now = datetime(2026, 4, 19, 19, 0, 0, tzinfo=timezone.utc)
+        assert parse_reset_text("just a normal message", reference_time=now) is None
+
+    def test_parses_2pm_vancouver_when_reference_is_before_target_today(self):
+        # 2026-04-19 12:30 PDT (America/Vancouver, UTC-7) = 19:30 UTC
+        # Expected reset: 2026-04-19 14:00 PDT = 21:00 UTC
+        ref = datetime(2026, 4, 19, 19, 30, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text("resets 2pm (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)
+
+    def test_parses_2pm_vancouver_when_reference_is_after_target_rolls_to_tomorrow(self):
+        # 2026-04-19 15:30 PDT = 22:30 UTC -> next 2pm Vancouver is tomorrow
+        # Expected reset: 2026-04-20 14:00 PDT = 21:00 UTC
+        ref = datetime(2026, 4, 19, 22, 30, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text("resets 2pm (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 20, 21, 0, 0, tzinfo=timezone.utc)
+
+    def test_parses_3am_next_morning(self):
+        # Reference: 2026-04-15 06:00 UTC (= 23:00 on 04-14 Vancouver PDT).
+        # Next 3am Vancouver from 23:00 is the upcoming morning (2026-04-15 03:00 PDT = 10:00 UTC).
+        ref = datetime(2026, 4, 15, 6, 0, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text("resets 3am (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+    def test_parses_12pm_as_noon(self):
+        # 2026-04-19 08:00 PDT = 15:00 UTC; next noon PDT = 19:00 UTC.
+        ref = datetime(2026, 4, 19, 15, 0, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text("resets 12pm (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 19, 19, 0, 0, tzinfo=timezone.utc)
+
+    def test_parses_12am_as_midnight(self):
+        # 2026-04-19 20:00 PDT = 03:00 UTC on 04-20; next midnight PDT is 00:00 04-20 PDT = 07:00 UTC 04-20.
+        ref = datetime(2026, 4, 19, 22, 0, 0, tzinfo=timezone.utc)  # 15:00 PDT
+        dt = parse_reset_text("resets 12am (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 20, 7, 0, 0, tzinfo=timezone.utc)
+
+    def test_parses_explicit_minutes(self):
+        # "resets 2:30pm (America/Vancouver)" -> 14:30 PDT = 21:30 UTC.
+        ref = datetime(2026, 4, 19, 19, 0, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text("resets 2:30pm (America/Vancouver)", reference_time=ref)
+        assert dt == datetime(2026, 4, 19, 21, 30, 0, tzinfo=timezone.utc)
+
+    def test_extracts_marker_from_longer_prose(self):
+        # Real-world text surrounds the marker with descriptive prose.
+        ref = datetime(2026, 4, 19, 19, 0, 0, tzinfo=timezone.utc)
+        dt = parse_reset_text(
+            "You're out of extra usage · resets 2pm (America/Vancouver)",
+            reference_time=ref,
+        )
+        assert dt == datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)
+
+
+class TestFindLimitResetInTailNewFormat:
+    """find_limit_reset_in_tail also detects the new JSONL-structured format."""
+
+    def _write_rate_limit_entry(self, path: Path, *, text: str, ts_iso: str) -> None:
+        entry = {
+            "parentUuid": "aaa",
+            "type": "assistant",
+            "uuid": "bbb",
+            "timestamp": ts_iso,
+            "message": {
+                "model": "<synthetic>",
+                "role": "assistant",
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "stop_sequence",
+            },
+            "error": "rate_limit",
+            "isApiErrorMessage": True,
+            "apiErrorStatus": 429,
+        }
+        path.write_text(json.dumps(entry) + "\n")
+
+    def test_detects_new_format_rate_limit_entry(self, tmp_path: Path):
+        p = tmp_path / "session.jsonl"
+        # Reference the marker timestamp (12:30 PDT) for next-occurrence rollover.
+        self._write_rate_limit_entry(
+            p,
+            text="You're out of extra usage · resets 2pm (America/Vancouver)",
+            ts_iso="2026-04-19T19:30:00.000Z",
+        )
+        dt = find_limit_reset_in_tail(
+            p, now_fn=lambda: datetime(2026, 4, 19, 19, 30, 0, tzinfo=timezone.utc)
+        )
+        assert dt == datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)
+
+    def test_ignores_non_rate_limit_errors(self, tmp_path: Path):
+        p = tmp_path / "session.jsonl"
+        entry = {
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": "something broke"}]},
+            "error": "some_other_error",
+            "isApiErrorMessage": True,
+        }
+        p.write_text(json.dumps(entry) + "\n")
+        assert find_limit_reset_in_tail(
+            p, now_fn=lambda: datetime(2026, 4, 19, 19, 30, 0, tzinfo=timezone.utc)
+        ) is None
+
+    def test_picks_most_recent_when_multiple_rate_limit_entries(self, tmp_path: Path):
+        # Two rate-limit entries; the later one (3pm) should win over the earlier (2pm).
+        p = tmp_path / "session.jsonl"
+        lines = []
+        for text, ts in [
+            ("You're out of extra usage · resets 2pm (America/Vancouver)",
+             "2026-04-19T19:30:00.000Z"),
+            ("You're out of extra usage · resets 3pm (America/Vancouver)",
+             "2026-04-19T20:30:00.000Z"),
+        ]:
+            lines.append(json.dumps({
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {"content": [{"type": "text", "text": text}]},
+                "error": "rate_limit",
+            }))
+        p.write_text("\n".join(lines) + "\n")
+        dt = find_limit_reset_in_tail(
+            p, now_fn=lambda: datetime(2026, 4, 19, 20, 30, 0, tzinfo=timezone.utc)
+        )
+        # 3pm PDT = 22:00 UTC
+        assert dt == datetime(2026, 4, 19, 22, 0, 0, tzinfo=timezone.utc)
+
+    def test_real_world_fixture_detects_rate_limit(self):
+        """Reads the harvested real-world fixture containing multiple rate-limit variants.
+
+        The fixture's last marker is '3am (America/Vancouver)' harvested from a
+        live JSONL; with a fixed reference time just before that, we should get
+        the upcoming 3am Vancouver.
+        """
+        fx = Path(__file__).parent / "fixtures" / "rate_limit_new_format.jsonl"
+        # 2026-04-15 06:00 UTC = 23:00 PDT on 04-14 -> next 3am PDT = 2026-04-15 10:00 UTC.
+        ref = datetime(2026, 4, 15, 6, 0, 0, tzinfo=timezone.utc)
+        dt = find_limit_reset_in_tail(fx, now_fn=lambda: ref)
+        assert dt == datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+    def test_legacy_format_still_detected(self, tmp_path: Path):
+        """Pre-2.1 sessions with the old 'Claude AI usage limit reached|<ts>' format still work."""
+        p = tmp_path / "legacy.jsonl"
+        p.write_text(
+            '{"role":"user","content":"hi"}\n'
+            '{"role":"system","error":"Claude AI usage limit reached|1776301200"}\n'
+        )
+        dt = find_limit_reset_in_tail(p)
+        assert dt == datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
+
+    def test_finds_marker_beyond_legacy_16kb_window(self, tmp_path: Path):
+        """Sessions with lots of chatter after the marker should still detect it.
+
+        The old implementation scanned only the last 16 KB of the file, so a
+        marker written early in a long session would scroll out of view.
+        """
+        p = tmp_path / "chatty.jsonl"
+        marker = json.dumps({
+            "type": "assistant",
+            "timestamp": "2026-04-19T19:30:00.000Z",
+            "message": {"content": [{"type": "text",
+                                     "text": "You're out of extra usage · resets 2pm (America/Vancouver)"}]},
+            "error": "rate_limit",
+        })
+        # Write marker first, then ~32 KB of normal activity after it.
+        filler_line = json.dumps({"type": "user", "message": {"content": "x" * 200}}) + "\n"
+        p.write_text(marker + "\n" + filler_line * 200)
+        dt = find_limit_reset_in_tail(
+            p, now_fn=lambda: datetime(2026, 4, 19, 19, 30, 0, tzinfo=timezone.utc)
+        )
+        assert dt == datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)

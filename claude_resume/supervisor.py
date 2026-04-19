@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import time as _time
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
@@ -27,16 +29,71 @@ log = logging.getLogger("claude_resume.supervisor")
 
 LIMIT_RE = re.compile(r"Claude AI usage limit reached\|(\d{10})")
 
+# New-format marker text: "resets 2pm (America/Vancouver)" or "resets 2:30pm (<tz>)".
+_RESET_RE = re.compile(
+    r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
+
 
 def parse_reset_timestamp(ts: str) -> datetime:
     """Parse a 10-digit unix timestamp string into an aware UTC datetime."""
     return datetime.fromtimestamp(int(ts), tz=timezone.utc)
 
 
-def find_limit_reset_in_tail(jsonl_path: Path, *, tail_bytes: int = 16 * 1024) -> Optional[datetime]:
-    """Scan the last tail_bytes of a JSONL for a limit-reached marker.
+def parse_reset_text(text: str, *, reference_time: datetime) -> Optional[datetime]:
+    """Extract a 'resets <H>[:MM]<am|pm> (<IANA tz>)' marker from text.
 
-    Returns the reset datetime (UTC) if found, else None. Missing file -> None.
+    Returns the next occurrence of that local time in the given timezone,
+    strictly after reference_time, as an aware UTC datetime. Returns None if
+    no marker is found or the timezone is unknown.
+    """
+    m = _RESET_RE.search(text)
+    if not m:
+        return None
+    hour12 = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) else 0
+    meridiem = m.group(3).lower()
+    tzname = m.group(4).strip()
+    try:
+        tz = ZoneInfo(tzname)
+    except ZoneInfoNotFoundError:
+        return None
+    hour24 = (hour12 % 12) + (12 if meridiem == "pm" else 0)
+    ref_local = reference_time.astimezone(tz)
+    target_local = ref_local.replace(hour=hour24, minute=minute, second=0, microsecond=0)
+    if target_local <= ref_local:
+        target_local += timedelta(days=1)
+    return target_local.astimezone(timezone.utc)
+
+
+def _parse_entry_timestamp(ts: Optional[object]) -> Optional[datetime]:
+    """Parse a JSONL entry's 'timestamp' field (e.g., '2026-04-19T19:30:00.000Z')."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def find_limit_reset_in_tail(
+    jsonl_path: Path,
+    *,
+    tail_bytes: int = 64 * 1024,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> Optional[datetime]:
+    """Scan the tail of a JSONL for a rate-limit marker.
+
+    Detection order (last match in the tail wins within each format):
+      1. New format (Claude Code v2.1+): structured JSONL entry with
+         top-level ``"error": "rate_limit"`` and a ``message.content[].text``
+         like ``"You're out of extra usage · resets 2pm (America/Vancouver)"``.
+         The entry's own ``timestamp`` is used as the reference for
+         next-occurrence rollover when present, falling back to ``now_fn()``.
+      2. Legacy format: ``"Claude AI usage limit reached|<10-digit unix ts>"``.
+
+    Returns an aware UTC datetime, or None. Missing file -> None.
     """
     try:
         size = jsonl_path.stat().st_size
@@ -46,10 +103,42 @@ def find_limit_reset_in_tail(jsonl_path: Path, *, tail_bytes: int = 16 * 1024) -
         if size > tail_bytes:
             f.seek(size - tail_bytes)
         data = f.read().decode("utf-8", errors="replace")
+
+    # Pass 1: new-format structured entries. Iterate forward so the last match wins.
+    # Pre-filter with a cheap substring check (works for both compact JSONL from
+    # claude-code and pretty-printed json.dumps output in tests) before the
+    # stricter JSON parse + error-code check.
+    latest: Optional[datetime] = None
+    for line in data.splitlines():
+        if "rate_limit" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if obj.get("error") != "rate_limit":
+            continue
+        text = ""
+        message = obj.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "text":
+                        text = c.get("text", "")
+                        break
+        ref = _parse_entry_timestamp(obj.get("timestamp")) or now_fn()
+        reset = parse_reset_text(text, reference_time=ref)
+        if reset is not None:
+            latest = reset
+    if latest is not None:
+        return latest
+
+    # Pass 2: legacy regex fallback.
     matches = list(LIMIT_RE.finditer(data))
-    if not matches:
-        return None
-    return parse_reset_timestamp(matches[-1].group(1))
+    if matches:
+        return parse_reset_timestamp(matches[-1].group(1))
+    return None
 
 
 @dataclass(frozen=True)
