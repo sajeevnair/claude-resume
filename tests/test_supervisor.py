@@ -15,6 +15,7 @@ from claude_resume.supervisor import (
     parse_reset_text,
     parse_reset_timestamp,
     run_supervisor,
+    scan_tracked_jsonls_for_limits,
     scan_workbench,
 )
 from claude_resume.tmux import Pane
@@ -427,3 +428,204 @@ class TestFindLimitResetInTailNewFormat:
             p, now_fn=lambda: datetime(2026, 4, 19, 19, 30, 0, tzinfo=timezone.utc)
         )
         assert dt == datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Periodic JSONL scanning (for the overnight/sleep case where watchdog's
+# on_modified does not fire reliably after a rate-limit marker is written).
+# ---------------------------------------------------------------------------
+
+
+class TestScanTrackedJsonlsForLimits:
+    """scan_tracked_jsonls_for_limits dispatches handle_limit_hit for any tracked pane
+    whose JSONL contains an unseen rate-limit marker.
+    """
+
+    def _write_rate_limit_jsonl(self, path: Path, *, text: str, ts_iso: str) -> None:
+        entry = {
+            "type": "assistant",
+            "timestamp": ts_iso,
+            "message": {"content": [{"type": "text", "text": text}]},
+            "error": "rate_limit",
+        }
+        path.write_text(json.dumps(entry) + "\n")
+
+    def _state_with_pane(self, state_path: Path, jsonl: Path, session_uuid: str, **overrides):
+        from claude_resume.state import State, TrackedPane, save_state
+        pane = TrackedPane(
+            pane_id="%42",
+            tmux_session="claude-work",
+            tmux_window="claude-work",
+            cwd="/Users/x/code/y",
+            project_slug="-Users-x-code-y",
+            session_uuid=session_uuid,
+            jsonl_path=str(jsonl),
+            first_seen_at="2026-04-19T12:00:00-07:00",
+            **overrides,
+        )
+        save_state(state_path, State(tracked_panes={"%42": pane}))
+
+    def test_dispatches_when_jsonl_has_unseen_marker(self, tmp_path: Path, session_uuid: str):
+        jsonl = tmp_path / "session.jsonl"
+        # Entry ts 12:30 PDT; "resets 2pm" -> 14:00 PDT = 21:00 UTC.
+        self._write_rate_limit_jsonl(
+            jsonl,
+            text="You're out of extra usage · resets 2pm (America/Vancouver)",
+            ts_iso="2026-04-19T19:30:00.000Z",
+        )
+        state_path = tmp_path / "state.json"
+        self._state_with_pane(state_path, jsonl, session_uuid)
+
+        dispatched: list[tuple[str, datetime]] = []
+        scan_tracked_jsonls_for_limits(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            dispatch_fn=lambda pid, ts: dispatched.append((pid, ts)),
+        )
+        assert dispatched == [
+            ("%42", datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc))
+        ]
+
+    def test_does_not_dispatch_when_last_reset_at_already_matches(
+        self, tmp_path: Path, session_uuid: str
+    ):
+        jsonl = tmp_path / "session.jsonl"
+        self._write_rate_limit_jsonl(
+            jsonl,
+            text="You're out of extra usage · resets 2pm (America/Vancouver)",
+            ts_iso="2026-04-19T19:30:00.000Z",
+        )
+        state_path = tmp_path / "state.json"
+        # Pane already recorded the same reset — scan should be a no-op.
+        self._state_with_pane(
+            state_path, jsonl, session_uuid,
+            last_reset_at="2026-04-19T21:00:00+00:00",
+        )
+
+        dispatched: list[tuple[str, datetime]] = []
+        scan_tracked_jsonls_for_limits(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            dispatch_fn=lambda pid, ts: dispatched.append((pid, ts)),
+        )
+        assert dispatched == []
+
+    def test_skips_pane_whose_jsonl_does_not_exist(
+        self, tmp_path: Path, session_uuid: str
+    ):
+        state_path = tmp_path / "state.json"
+        self._state_with_pane(state_path, tmp_path / "missing.jsonl", session_uuid)
+
+        dispatched: list[tuple[str, datetime]] = []
+        scan_tracked_jsonls_for_limits(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            dispatch_fn=lambda pid, ts: dispatched.append((pid, ts)),
+        )
+        assert dispatched == []
+
+    def test_no_dispatch_when_jsonl_has_no_marker(
+        self, tmp_path: Path, session_uuid: str
+    ):
+        jsonl = tmp_path / "session.jsonl"
+        jsonl.write_text('{"type":"user","message":{"content":"hi"}}\n')
+        state_path = tmp_path / "state.json"
+        self._state_with_pane(state_path, jsonl, session_uuid)
+
+        dispatched: list[tuple[str, datetime]] = []
+        scan_tracked_jsonls_for_limits(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            dispatch_fn=lambda pid, ts: dispatched.append((pid, ts)),
+        )
+        assert dispatched == []
+
+    def test_dispatches_across_multiple_panes(
+        self, tmp_path: Path, session_uuid: str
+    ):
+        from claude_resume.state import State, TrackedPane, save_state
+        j1 = tmp_path / "a.jsonl"
+        j2 = tmp_path / "b.jsonl"
+        self._write_rate_limit_jsonl(
+            j1, text="resets 2pm (America/Vancouver)",
+            ts_iso="2026-04-19T19:30:00.000Z",
+        )
+        self._write_rate_limit_jsonl(
+            j2, text="resets 3pm (America/Vancouver)",
+            ts_iso="2026-04-19T20:30:00.000Z",
+        )
+        state_path = tmp_path / "state.json"
+        panes = {
+            "%42": TrackedPane(
+                pane_id="%42", tmux_session="claude-work", tmux_window="claude-work",
+                cwd="/Users/x/code/a", project_slug="-Users-x-code-a",
+                session_uuid=session_uuid, jsonl_path=str(j1),
+                first_seen_at="2026-04-19T12:00:00-07:00",
+            ),
+            "%43": TrackedPane(
+                pane_id="%43", tmux_session="claude-work", tmux_window="claude-work",
+                cwd="/Users/x/code/b", project_slug="-Users-x-code-b",
+                session_uuid=session_uuid, jsonl_path=str(j2),
+                first_seen_at="2026-04-19T12:00:00-07:00",
+            ),
+        }
+        save_state(state_path, State(tracked_panes=panes))
+
+        dispatched: list[tuple[str, datetime]] = []
+        scan_tracked_jsonls_for_limits(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            dispatch_fn=lambda pid, ts: dispatched.append((pid, ts)),
+        )
+        assert sorted(dispatched) == sorted([
+            ("%42", datetime(2026, 4, 19, 21, 0, 0, tzinfo=timezone.utc)),
+            ("%43", datetime(2026, 4, 19, 22, 0, 0, tzinfo=timezone.utc)),
+        ])
+
+
+class TestRunSupervisorPeriodicScan:
+    """Main loop must invoke scan_tracked_jsonls_for_limits each tick so a marker
+    written while the handler's watchdog was idle or asleep still gets processed.
+    """
+
+    def test_main_loop_invokes_periodic_scan(self, tmp_path: Path, session_uuid: str):
+        cwd = tmp_path / "proj"
+        cwd.mkdir()
+        projects_root = tmp_path / "projects"
+        projects_root.mkdir()
+        slug = cwd_to_slug(cwd)
+        slug_dir = projects_root / slug
+        slug_dir.mkdir()
+        jsonl = slug_dir / f"{session_uuid}.jsonl"
+        jsonl.write_text("{}\n")
+
+        state_dir = tmp_path / "claude-resume"
+        stop = threading.Event()
+
+        def _list_panes(name):
+            stop.set()
+            return [Pane(pane_id="%42", pane_pid=99100, cwd=str(cwd))]
+
+        scan_calls: list[dict] = []
+
+        def _fake_scan(**kwargs):
+            scan_calls.append(kwargs)
+            return 0
+
+        with patch("claude_resume.supervisor.list_panes", side_effect=_list_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=True), \
+             patch("claude_resume.supervisor.Observer"), \
+             patch("claude_resume.supervisor.scan_tracked_jsonls_for_limits",
+                   side_effect=_fake_scan):
+            run_supervisor(
+                state_dir=state_dir,
+                workbench_session="claude-work",
+                projects_root=projects_root,
+                scan_interval_seconds=0.05,
+                notifier=NoopNotifier(),
+                stop_event=stop,
+            )
+
+        assert len(scan_calls) >= 1
+        # Each call should have gotten a state_path keyword pointing at our state file.
+        assert scan_calls[0]["state_path"] == state_dir / "state.json"

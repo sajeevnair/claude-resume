@@ -261,6 +261,75 @@ def handle_limit_hit(
     )
 
 
+def _spawn_limit_hit_handler(
+    *,
+    state_path: Path,
+    notifier: Notifier,
+    pane_id: str,
+    reset_at: datetime,
+) -> None:
+    """Start the handle_limit_hit worker thread with production dependencies wired in."""
+    t = threading.Thread(
+        target=handle_limit_hit,
+        kwargs=dict(
+            state_path=state_path,
+            pane_id=pane_id,
+            reset_at=reset_at,
+            notifier=notifier,
+            schedule_wake_fn=schedule_wake,
+            resume_fn=lambda pid, uuid: execute_resume(pane_id=pid, session_uuid=uuid),
+        ),
+        daemon=True,
+    )
+    t.start()
+
+
+def scan_tracked_jsonls_for_limits(
+    *,
+    state_path: Path,
+    notifier: Notifier,
+    dispatch_fn: Optional[Callable[[str, datetime], None]] = None,
+) -> int:
+    """Scan each tracked pane's JSONL and dispatch handle_limit_hit for any unseen marker.
+
+    This is a polling counterpart to ``_LimitHitHandler.on_modified``: watchdog's
+    FSEvents-based modified notifications can be missed across sleep/wake or long
+    idle periods on macOS, so the main supervisor loop calls this every tick to
+    guarantee detection within ``scan_interval_seconds``.
+
+    Deduplication is the same as the event handler: a pane whose ``last_reset_at``
+    already equals the discovered ``reset_at.isoformat()`` is skipped.
+
+    ``dispatch_fn`` is injected for tests. In production it starts a worker thread
+    running ``handle_limit_hit``; in tests it records the call.
+
+    Returns the number of panes dispatched this call.
+    """
+    state = load_state(state_path)
+    dispatched = 0
+    for pane_id, pane in state.tracked_panes.items():
+        jsonl = Path(pane.jsonl_path)
+        if not jsonl.exists():
+            continue
+        reset_at = find_limit_reset_in_tail(jsonl)
+        if reset_at is None:
+            continue
+        if pane.last_reset_at == reset_at.isoformat():
+            continue
+        log.info("periodic scan: limit hit on pane %s, reset at %s", pane_id, reset_at)
+        if dispatch_fn is None:
+            _spawn_limit_hit_handler(
+                state_path=state_path,
+                notifier=notifier,
+                pane_id=pane_id,
+                reset_at=reset_at,
+            )
+        else:
+            dispatch_fn(pane_id, reset_at)
+        dispatched += 1
+    return dispatched
+
+
 class _LimitHitHandler(FileSystemEventHandler):
     def __init__(self, state_path: Path, notifier: Notifier):
         self._state_path = state_path
@@ -287,19 +356,12 @@ class _LimitHitHandler(FileSystemEventHandler):
         if matched.last_reset_at == reset_at.isoformat():
             return
         log.info("limit hit on pane %s, reset at %s", matched.pane_id, reset_at)
-        t = threading.Thread(
-            target=handle_limit_hit,
-            kwargs=dict(
-                state_path=self._state_path,
-                pane_id=matched.pane_id,
-                reset_at=reset_at,
-                notifier=self._notifier,
-                schedule_wake_fn=schedule_wake,
-                resume_fn=lambda pid, uuid: execute_resume(pane_id=pid, session_uuid=uuid),
-            ),
-            daemon=True,
+        _spawn_limit_hit_handler(
+            state_path=self._state_path,
+            notifier=self._notifier,
+            pane_id=matched.pane_id,
+            reset_at=reset_at,
         )
-        t.start()
 
 
 def _acquire_lock(pid_path: Path):
@@ -375,6 +437,12 @@ def run_supervisor(
             if state.supervisor:
                 state.supervisor.last_heartbeat_at = datetime.now().astimezone().isoformat()
             save_state(state_path, state)
+
+            # Periodic rescan of tracked JSONLs. Watchdog's on_modified is the
+            # primary detector, but FSEvents can miss modifications across sleep
+            # or long idle periods; this poll guarantees detection within one
+            # scan_interval.
+            scan_tracked_jsonls_for_limits(state_path=state_path, notifier=notifier)
     finally:
         observer.stop()
         observer.join(timeout=2)
