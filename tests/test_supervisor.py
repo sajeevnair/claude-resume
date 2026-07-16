@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -14,6 +14,7 @@ from claude_resume.supervisor import (
     handle_limit_hit,
     parse_reset_text,
     parse_reset_timestamp,
+    resume_due_panes,
     run_supervisor,
     scan_tracked_jsonls_for_limits,
     scan_workbench,
@@ -145,58 +146,165 @@ class TestExecuteResume:
         assert recorded == [0.5]
 
 
+def _tracked_pane(session_uuid: str, jsonl_path: str, **overrides):
+    from claude_resume.state import TrackedPane
+
+    base = dict(
+        pane_id="%42",
+        tmux_session="claude-work",
+        tmux_window="claude-work:0",
+        cwd="/Users/x/code/y",
+        project_slug="-Users-x-code-y",
+        session_uuid=session_uuid,
+        jsonl_path=jsonl_path,
+        first_seen_at="2026-04-17T08:00:00-07:00",
+    )
+    base.update(overrides)
+    return TrackedPane(**base)
+
+
 class TestHandleLimitHit:
-    def test_notifies_schedules_wake_sleeps_resumes_updates_state(
+    """handle_limit_hit is detection-only now: it persists the reset time and
+    schedules the OS wake, but does NOT sleep or resume. Resumption is driven by
+    resume_due_panes on the main loop, so it survives a supervisor restart.
+    """
+
+    def test_records_reset_and_schedules_wake_without_resuming(
         self, tmp_path: Path, session_uuid: str
     ):
-        # Build a state with one tracked pane.
-        from claude_resume.state import State, TrackedPane, save_state
+        from claude_resume.state import State, load_state, save_state
 
         state_path = tmp_path / "state.json"
-        pane = TrackedPane(
-            pane_id="%42",
-            tmux_session="claude-work",
-            tmux_window="claude-work:0",
-            cwd="/Users/x/code/y",
-            project_slug="-Users-x-code-y",
-            session_uuid=session_uuid,
-            jsonl_path=str(tmp_path / "fake.jsonl"),
-            first_seen_at="2026-04-17T08:00:00-07:00",
-        )
-        state = State(tracked_panes={"%42": pane})
-        save_state(state_path, state)
+        pane = _tracked_pane(session_uuid, str(tmp_path / "fake.jsonl"))
+        save_state(state_path, State(tracked_panes={"%42": pane}))
 
-        notifier = NoopNotifier()
         reset_at = datetime(2026, 4, 16, 1, 0, 0, tzinfo=timezone.utc)
         schedule_calls: list[datetime] = []
-        resume_calls: list[tuple[str, str]] = []
-        sleep_calls: list[float] = []
 
         handle_limit_hit(
             state_path=state_path,
             pane_id="%42",
             reset_at=reset_at,
-            notifier=notifier,
+            notifier=NoopNotifier(),
             schedule_wake_fn=lambda at: (schedule_calls.append(at), True)[1],
-            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
-            now_fn=lambda: reset_at,  # already past reset — skip real sleep
-            sleep_fn=sleep_calls.append,
+            now_fn=lambda: reset_at,
             wake_buffer_seconds=30,
         )
 
-        # schedule_wake called with reset - 30s (as local datetime)
-        assert len(schedule_calls) == 1
-        # resume_fn called with pane+uuid
-        assert resume_calls == [("%42", session_uuid)]
-        # now == reset, so remaining <= 0 — no sleep should have been invoked
-        assert sleep_calls == []
-        # State updated
-        from claude_resume.state import load_state
-
+        assert len(schedule_calls) == 1  # OS wake scheduled
         reloaded = load_state(state_path)
-        assert reloaded.tracked_panes["%42"].resume_count == 1
-        assert reloaded.tracked_panes["%42"].last_resumed_at is not None
-        assert reloaded.tracked_panes["%42"].last_limit_hit_at is not None
+        p = reloaded.tracked_panes["%42"]
+        assert p.last_reset_at == reset_at.isoformat()  # reset persisted for durability
+        assert p.last_limit_hit_at is not None
+        # No resume happens in this function.
+        assert p.resume_count == 0
+        assert p.last_resumed_at is None
+
+
+class TestResumeDuePanes:
+    """resume_due_panes resumes any pane whose persisted reset has passed and that
+    hasn't been resumed for that reset yet — the durable replacement for the old
+    in-thread sleep. Because it reads state from disk, it resumes correctly even
+    when the limit was recorded by a *previous* supervisor process (restart).
+    """
+
+    def test_resumes_from_persisted_state_after_restart(
+        self, tmp_path: Path, session_uuid: str
+    ):
+        from claude_resume.state import State, load_state, save_state
+
+        state_path = tmp_path / "state.json"
+        reset_at = datetime(2026, 4, 20, 8, 0, 0, tzinfo=timezone.utc)
+        # As if a prior process recorded the limit hit, then died during the wait.
+        pane = _tracked_pane(
+            session_uuid, str(tmp_path / "x.jsonl"),
+            last_limit_hit_at="2026-04-20T02:00:00+00:00",
+            last_reset_at=reset_at.isoformat(),
+        )
+        save_state(state_path, State(tracked_panes={"%42": pane}))
+
+        resume_calls: list[tuple[str, str]] = []
+        n = resume_due_panes(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
+            now_fn=lambda: reset_at + timedelta(minutes=1),  # reset has passed
+        )
+
+        assert n == 1
+        assert resume_calls == [("%42", session_uuid)]
+        p = load_state(state_path).tracked_panes["%42"]
+        assert p.resume_count == 1
+        assert p.last_resumed_at is not None
+
+    def test_does_not_resume_before_reset(self, tmp_path: Path, session_uuid: str):
+        from claude_resume.state import State, save_state
+
+        state_path = tmp_path / "state.json"
+        reset_at = datetime(2026, 4, 20, 8, 0, 0, tzinfo=timezone.utc)
+        pane = _tracked_pane(
+            session_uuid, str(tmp_path / "x.jsonl"), last_reset_at=reset_at.isoformat()
+        )
+        save_state(state_path, State(tracked_panes={"%42": pane}))
+
+        resume_calls: list[tuple[str, str]] = []
+        n = resume_due_panes(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
+            now_fn=lambda: reset_at - timedelta(minutes=1),  # not due yet
+        )
+        assert n == 0
+        assert resume_calls == []
+
+    def test_does_not_double_resume_same_reset(self, tmp_path: Path, session_uuid: str):
+        from claude_resume.state import State, save_state
+
+        state_path = tmp_path / "state.json"
+        reset_at = datetime(2026, 4, 20, 8, 0, 0, tzinfo=timezone.utc)
+        # Already resumed for this reset.
+        pane = _tracked_pane(
+            session_uuid, str(tmp_path / "x.jsonl"),
+            last_reset_at=reset_at.isoformat(),
+            last_resumed_at=(reset_at + timedelta(seconds=5)).isoformat(),
+            resume_count=1,
+        )
+        save_state(state_path, State(tracked_panes={"%42": pane}))
+
+        resume_calls: list[tuple[str, str]] = []
+        n = resume_due_panes(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
+            now_fn=lambda: reset_at + timedelta(hours=1),
+        )
+        assert n == 0
+        assert resume_calls == []
+
+    def test_resumes_again_after_a_new_later_reset(self, tmp_path: Path, session_uuid: str):
+        from claude_resume.state import State, save_state
+
+        state_path = tmp_path / "state.json"
+        first_reset = datetime(2026, 4, 20, 8, 0, 0, tzinfo=timezone.utc)
+        second_reset = datetime(2026, 4, 20, 19, 0, 0, tzinfo=timezone.utc)
+        # Resumed for the first reset; a second, later limit hit was then recorded.
+        pane = _tracked_pane(
+            session_uuid, str(tmp_path / "x.jsonl"),
+            last_reset_at=second_reset.isoformat(),
+            last_resumed_at=(first_reset + timedelta(seconds=5)).isoformat(),
+            resume_count=1,
+        )
+        save_state(state_path, State(tracked_panes={"%42": pane}))
+
+        resume_calls: list[tuple[str, str]] = []
+        n = resume_due_panes(
+            state_path=state_path,
+            notifier=NoopNotifier(),
+            resume_fn=lambda pid, uuid: resume_calls.append((pid, uuid)),
+            now_fn=lambda: second_reset + timedelta(minutes=1),
+        )
+        assert n == 1
+        assert resume_calls == [("%42", session_uuid)]
 
 
 class TestRunSupervisorSmoke:
@@ -629,3 +737,41 @@ class TestRunSupervisorPeriodicScan:
         assert len(scan_calls) >= 1
         # Each call should have gotten a state_path keyword pointing at our state file.
         assert scan_calls[0]["state_path"] == state_dir / "state.json"
+
+    def test_main_loop_invokes_resume_due_panes(self, tmp_path: Path, session_uuid: str):
+        """The durable resume check must run every tick (and thus on the first tick
+        after a restart), so a reset recorded by a prior process gets resumed."""
+        cwd = tmp_path / "proj"
+        cwd.mkdir()
+        projects_root = tmp_path / "projects"
+        projects_root.mkdir()
+        slug = cwd_to_slug(cwd)
+        slug_dir = projects_root / slug
+        slug_dir.mkdir()
+        (slug_dir / f"{session_uuid}.jsonl").write_text("{}\n")
+
+        state_dir = tmp_path / "claude-resume"
+        stop = threading.Event()
+
+        def _list_panes(name):
+            stop.set()
+            return [Pane(pane_id="%42", pane_pid=99100, cwd=str(cwd))]
+
+        resume_calls: list[dict] = []
+
+        with patch("claude_resume.supervisor.list_panes", side_effect=_list_panes), \
+             patch("claude_resume.supervisor.has_claude_child", return_value=True), \
+             patch("claude_resume.supervisor.Observer"), \
+             patch("claude_resume.supervisor.resume_due_panes",
+                   side_effect=lambda **kw: resume_calls.append(kw) or 0):
+            run_supervisor(
+                state_dir=state_dir,
+                workbench_session="claude-work",
+                projects_root=projects_root,
+                scan_interval_seconds=0.05,
+                notifier=NoopNotifier(),
+                stop_event=stop,
+            )
+
+        assert len(resume_calls) >= 1
+        assert resume_calls[0]["state_path"] == state_dir / "state.json"

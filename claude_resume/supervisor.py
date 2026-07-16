@@ -204,23 +204,22 @@ def handle_limit_hit(
     reset_at: datetime,  # aware UTC
     notifier: Notifier,
     schedule_wake_fn: Callable[[datetime], bool],
-    resume_fn: Callable[[str, str], None],
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    sleep_fn: Callable[[float], None] = _time.sleep,
     wake_buffer_seconds: int = 30,
 ) -> None:
-    """Full hot-path handler for a single limit hit on a tracked pane.
+    """Detection-only handler for a single limit hit on a tracked pane.
 
     Steps:
       1. Look up tracked pane; record last_limit_hit_at + last_reset_at.
-      2. Schedule wake for (reset - buffer), local time.
+      2. Schedule an OS wake for (reset - buffer), local time.
       3. Notify "limit_hit".
-      4. Sleep until reset.
-      5. Call resume_fn(pane_id, session_uuid).
-      6. Record last_resumed_at, increment resume_count.
-      7. Notify "resumed".
 
-    All scheduling/sleep/resume are injected for testability.
+    The resume itself is NOT done here. It is driven by ``resume_due_panes`` on
+    the main supervisor loop once ``reset_at`` passes. Persisting the reset time
+    and resuming from the loop (rather than sleeping in this thread until reset)
+    is what makes resumption durable: a supervisor restart during the — often
+    hours-long — wait no longer loses the pending resume. The scheduled ``pmset``
+    wake ensures the Mac is awake for the loop to act at reset time.
     """
     state = load_state(state_path)
     pane = state.tracked_panes.get(pane_id)
@@ -240,25 +239,57 @@ def handle_limit_hit(
         message=f"pane {pane_id} ({pane.cwd}): limit hit, resuming at {reset_at.astimezone().strftime('%-I:%M%p').lower()}",
     )
 
-    remaining = (reset_at - now_fn()).total_seconds()
-    if remaining > 0:
-        sleep_fn(remaining)
 
-    resume_fn(pane_id, pane.session_uuid)
+def resume_due_panes(
+    *,
+    state_path: Path,
+    notifier: Notifier,
+    resume_fn: Optional[Callable[[str, str], None]] = None,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> int:
+    """Resume any tracked pane whose usage-limit reset has passed but that has not
+    been resumed for that reset yet.
 
-    # Reload state (file may have changed during sleep)
+    This is the durable counterpart to the old in-thread sleep. The reset time is
+    persisted on the pane (``last_reset_at``); every supervisor tick — including
+    the first tick after a restart — re-evaluates it here. A pane is *due* when:
+
+      * ``last_reset_at`` is set and now >= that reset, and
+      * it has not been resumed for that reset — ``last_resumed_at`` is None or
+        strictly older than ``last_reset_at`` (a later reset than the last resume
+        means a fresh limit hit that still needs servicing).
+
+    ``resume_fn`` is injected for tests; in production it drives ``execute_resume``.
+    Returns the number of panes resumed this call.
+    """
+    if resume_fn is None:
+        resume_fn = lambda pid, uuid: execute_resume(pane_id=pid, session_uuid=uuid)
     state = load_state(state_path)
-    pane = state.tracked_panes.get(pane_id)
-    if pane is not None:
-        pane.last_resumed_at = now_fn().isoformat()
+    now = now_fn()
+    resumed = 0
+    for pane_id, pane in state.tracked_panes.items():
+        if pane.last_reset_at is None:
+            continue
+        reset_at = datetime.fromisoformat(pane.last_reset_at)
+        if now < reset_at:
+            continue  # not due yet
+        if (
+            pane.last_resumed_at is not None
+            and datetime.fromisoformat(pane.last_resumed_at) >= reset_at
+        ):
+            continue  # already resumed for this reset
+        log.info("reset passed for pane %s (reset %s) — resuming", pane_id, reset_at)
+        resume_fn(pane_id, pane.session_uuid)
+        pane.last_resumed_at = now.isoformat()
         pane.resume_count += 1
         save_state(state_path, state)
-
-    notifier.notify(
-        event="resumed",
-        title="claude-resume",
-        message=f"pane {pane_id}: resumed",
-    )
+        notifier.notify(
+            event="resumed",
+            title="claude-resume",
+            message=f"pane {pane_id}: resumed",
+        )
+        resumed += 1
+    return resumed
 
 
 def _spawn_limit_hit_handler(
@@ -277,7 +308,6 @@ def _spawn_limit_hit_handler(
             reset_at=reset_at,
             notifier=notifier,
             schedule_wake_fn=schedule_wake,
-            resume_fn=lambda pid, uuid: execute_resume(pane_id=pid, session_uuid=uuid),
         ),
         daemon=True,
     )
@@ -443,6 +473,12 @@ def run_supervisor(
             # or long idle periods; this poll guarantees detection within one
             # scan_interval.
             scan_tracked_jsonls_for_limits(state_path=state_path, notifier=notifier)
+
+            # Durable resume: act on any pane whose persisted reset has passed.
+            # Runs every tick — including the first tick after a restart — so a
+            # limit recorded by a prior process is still resumed. This replaces
+            # the old sleep-in-a-thread model that lost pending resumes on restart.
+            resume_due_panes(state_path=state_path, notifier=notifier)
     finally:
         observer.stop()
         observer.join(timeout=2)
