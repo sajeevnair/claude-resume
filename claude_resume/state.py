@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -63,19 +64,31 @@ def load_state(path: Path) -> State:
 
 
 def save_state(path: Path, state: State) -> None:
-    """Atomic save: write to <path>.tmp, fsync, rename."""
+    """Atomic save: write to a unique temp file, fsync, rename.
+
+    The temp name is unique per call (not a fixed ``<path>.tmp``) because several
+    ``handle_limit_hit`` threads can save concurrently when panes sharing one
+    account hit the usage limit at once. A shared temp file let one thread's
+    ``replace`` move the file out from under another, whose ``replace`` then died
+    with FileNotFoundError — aborting the handler before it scheduled the resume.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
     payload = {
         "version": state.version,
         "tracked_panes": {pid: asdict(p) for pid, p in state.tracked_panes.items()},
         "supervisor": asdict(state.supervisor) if state.supervisor else None,
     }
-    with tmp.open("w") as f:
-        json.dump(payload, f, indent=2, sort_keys=True)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)  # atomic; each thread renames its own temp file
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def prune_panes(state: State, active_pane_ids: set[str]) -> State:
